@@ -1,0 +1,594 @@
+{
+  "name": "GDB - Stage 8C Analytics Ingestion",
+  "nodes": [
+    {
+      "parameters": {
+        "fileSelector": "C:/Users/<USER>/.n8n-files/stage8b/receipts/*.receipt.yaml",
+        "options": {}
+      },
+      "id": "a01",
+      "name": "A01 Read Receipts",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        32,
+        304
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// A02 Select Targets - real selection (design R1 s3; checkpoint 6).\n// Parses receipt YAML from A01's binary output; selects final_stage8b_result == published_verified.\n// Binary access via this.helpers.getBinaryDataBuffer (handles BOTH n8n binary storage modes -\n// raw base64 decode of binary.data.data breaks under filesystem mode; exec 103 finding), with\n// raw-decode fallback. Target tuple: { video_id, idempotency_key, job_id, receipt_file } -\n// design named project_id, which does not exist in receipt schema v1; job_id carried instead.\n// published_verified without video_id -> integrity fault -> AXX. Zero targets -> [] (clean no-op).\n// Throw-site marker helper (job spec R2/s4.5; the 07 s15j STAGE8B_MSG pattern). n8n's Code-node\n// error serialization strips everything before the LAST colon, so the plain text is colon-sanitised\n// (colons -> ';') and the exact pre-sanitisation message rides in a colon-free URI-encoded marker\n// that AXX decodes into upstream_error_message.\nconst fail8c = (code, vid, message) => {\n  const m = String(message);\n  throw new Error('@@STAGE8C_CODE=' + code + '@@' + (vid && /^[A-Za-z0-9_-]+$/.test(String(vid)) ? ' @@VID=' + vid + '@@' : '') + ' ' + m.replace(/:/g, ';') + ' @@STAGE8C_MSG=' + encodeURIComponent(m) + '@@');\n};\n// RETIREMENT SUPPORT (R4/F5, Owner ruling 2026-08-11) - this node now has FILESYSTEM ACCESS.\n// A02 previously had none: no require, no fs, no path constant, which D-074 cited as load-bearing\n// evidence that no node in this workflow reads a ledger. That conclusion is UNDISTURBED - A02 reads\n// a retirement MARKER in stage8b/receipts/ (the directory it already consumes receipts from), never\n// a ledger in stage8c/runs/. The property change is deliberate and recorded in D-078.\nconst fs = require('fs');\nconst path = require('path');\nconst targets = [];\nconst retiredIds = [];\nconst today = new Date().toISOString().slice(0, 10);\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  if (!item.binary || !item.binary.data) { continue; }\n  let text = null;\n  try {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n    text = buf.toString('utf8');\n  } catch (e) {\n    if (item.binary.data.data) { text = Buffer.from(item.binary.data.data, 'base64').toString('utf8'); }\n  }\n  const fileName = (item.binary.data.fileName) || (item.json && item.json.fileName) || 'unknown';\n  if (text === null) { fail8c('RECEIPT_PARSE_FAILED', null, 'no readable binary content in ' + fileName); }\n  const resM = /^final_stage8b_result:\\s*(\\S+)\\s*$/m.exec(text);\n  if (!resM) { fail8c('RECEIPT_PARSE_FAILED', null, 'no final_stage8b_result in ' + fileName + ' head=' + JSON.stringify(text.slice(0, 80))); }\n  if (resM[1] !== 'published_verified') { continue; }\n  const vidM = /^\\s+video_id:\\s*(\\S+)\\s*$/m.exec(text);\n  const vid = vidM ? vidM[1] : null;\n  if (!vid || vid === 'null' || !/^[A-Za-z0-9_-]+$/.test(vid)) {\n    fail8c('RECEIPT_INTEGRITY_FAULT', null, 'published_verified receipt without usable video_id: ' + fileName);\n  }\n  // RETIREMENT (R4/F5). Applied AFTER the published_verified predicate AND after the video_id\n  // integrity check, so a marker can only ever REMOVE a target - never add one, and never suppress\n  // an existing fault. Marker EXISTENCE is the entire signal: contents are NEVER parsed, so a\n  // malformed marker can neither block a run nor silently fail to retire (deliberate, not an\n  // oversight - D-078). The directory comes from A01's binary metadata, never a hardcoded constant:\n  // A01 owns the receipts path and a second copy would silently diverge (the D-072 defect class).\n  const dir = item.binary.data.directory;\n  if (!dir) {\n    fail8c('RECEIPT_RETIREMENT_UNVERIFIABLE', vid, 'A01 binary metadata carries no directory for ' + fileName + ' so retirement status cannot be determined; refusing to assume not-retired');\n  }\n  if (!/\\.receipt\\.yaml$/.test(fileName)) {\n    fail8c('RECEIPT_RETIREMENT_UNVERIFIABLE', vid, 'receipt filename does not end in .receipt.yaml so no marker name can be derived - ' + fileName);\n  }\n  let isRetired;\n  try {\n    isRetired = fs.existsSync(path.join(dir, fileName.replace(/\\.receipt\\.yaml$/, '.retired.yaml')));\n  } catch (e) {\n    fail8c('RECEIPT_RETIREMENT_UNVERIFIABLE', vid, 'retirement marker check failed for ' + fileName + ' - ' + (e && e.message ? e.message : String(e)));\n  }\n  if (isRetired) { retiredIds.push(vid); continue; }\n  const idemM = /^idempotency_key:\\s*(\\S+)\\s*$/m.exec(text);\n  const jobM = /^\\s+job_id:\\s*(\\S+)\\s*$/m.exec(text);\n  targets.push({ json: {\n    video_id: vid,\n    idempotency_key: idemM ? idemM[1] : null,\n    job_id: jobM ? jobM[1] : null,\n    receipt_file: fileName,\n    fetch_date: today\n  } });\n}\n// targets_selected_total keeps its EXACT meaning - the count of LIVE selected targets, i.e. the\n// number of items actually emitted. It is NOT widened to include retired ones: A10's accounting\n// reconciles against it and D-073's origin fallback depends on it.\nfor (const t of targets) {\n  t.json.targets_selected_total = targets.length;\n  t.json.targets_retired_total = retiredIds.length;\n  t.json.targets_retired_ids = retiredIds.slice();\n}\nreturn targets;"
+      },
+      "id": "a02",
+      "name": "A02 Select Targets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        304
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "a0l",
+      "name": "A0L Loop Over Targets",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        464,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://youtubeanalytics.googleapis.com/v2/reports",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "ids",
+              "value": "channel==MINE"
+            },
+            {
+              "name": "dimensions",
+              "value": "video"
+            },
+            {
+              "name": "filters",
+              "value": "={{ 'video==' + $('A0L Loop Over Targets').first().json.video_id }}"
+            },
+            {
+              "name": "metrics",
+              "value": "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,likes,comments,shares,subscribersGained,subscribersLost"
+            },
+            {
+              "name": "startDate",
+              "value": "={{ $now.toUTC().minus({ days: 27 }).toFormat('yyyy-MM-dd') }}"
+            },
+            {
+              "name": "endDate",
+              "value": "={{ $now.toUTC().toFormat('yyyy-MM-dd') }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a03",
+      "name": "A03 Fetch Metrics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        688,
+        192
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "<CREDENTIAL_ID>",
+          "name": "YouTube Analytics (read-only)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "A03 Fetch Metrics - YouTube Analytics API v2 reports.query, PER-TARGET (generalized from the exec-94 credential probe, which was channel-scoped with hardcoded dates and metrics=views). dimensions=video + filters=video==<target> so the response carries the video identifier A05's echo-match requires (rows[n][0] under columnHeaders[0].name=='video'). metrics = the nine R1 s4 core fields; impressions/impressionsCtr are NOT requested - they are metrics_optional in R1 s4 and the R1 open item flags that the Analytics API may not expose them at all; A05 populates that block only if a column actually arrives. WINDOW RULE: 28-day inclusive rolling window ending on the run's UTC date, derived at runtime ($now.toUTC()), never hardcoded - bounded per R1 s6, matches YouTube's standard 28-day reporting window, and .toUTC() makes endDate byte-identical to A02's fetch_date (new Date().toISOString().slice(0,10)) so the evidence filename date and the metrics window end cannot disagree across a midnight boundary. onError=continueErrorOutput routes fetch faults to AXF (per-target isolation, R1 s3). FIRST EXECUTION UNDER THESE PARAMS IS RED (real outbound call, Owner-witnessed) - checkpoint 2 discharged the credential probe only, not A03 as a per-target fetch."
+    },
+    {
+      "parameters": {
+        "url": "https://www.googleapis.com/youtube/v3/commentThreads",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "part",
+              "value": "snippet"
+            },
+            {
+              "name": "videoId",
+              "value": "={{ $('A0L Loop Over Targets').first().json.video_id }}"
+            },
+            {
+              "name": "maxResults",
+              "value": "100"
+            },
+            {
+              "name": "order",
+              "value": "time"
+            },
+            {
+              "name": "textFormat",
+              "value": "plainText"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "parameters": {
+                "parameters": [
+                  {
+                    "name": "pageToken",
+                    "value": "={{ $response.body.nextPageToken }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextPageToken }}",
+              "limitPagesFetched": true,
+              "maxRequests": 5
+            }
+          }
+        }
+      },
+      "id": "a04",
+      "name": "A04 Fetch Comments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        912,
+        192
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "<CREDENTIAL_ID>",
+          "name": "YouTube Comments (force-ssl)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "A04 Fetch Comments - YouTube Data API v3 commentThreads.list. part=snippet only (R1 s4 carries reply_count, served by snippet.totalReplyCount; reply BODIES are not in the schema, so 'replies' is not requested). maxResults=100, max 5 pages = 500 comments (R3); A05 sets truncated:true when the cap is hit with a nextPageToken still outstanding. Pagination is the node's built-in nextPageToken mode - never hand-rolled in Code. onError=continueErrorOutput routes fetch faults to AXF (per-target isolation, R1 s3). CREDENTIAL SCOPE: the bound Google OAuth2 credential is granted https://www.googleapis.com/auth/youtube.force-ssl. That scope permits writes on the channel, but YouTube's Data API reference lists it as the only authorization scope accepted for commentThreads.list, so no read-only scope will authorize this call. The scope is required by the API, not excess. This node issues a GET and performs only a read; no node in this workflow makes a write call."
+    },
+    {
+      "parameters": {
+        "jsCode": "// A05 Validate + Normalize - schema check, video_id echo-match, page merge, truncation\n// (design R1 s3/s4; job spec s4.2; Owner contract ruling 2026-08-04).\n// OFFLINE: no credential, no outbound call, NO DISK WRITE - A06 persists BOTH evidence records per\n// frozen R1 s3, so A05 emits TWO items per target:\n//   { evidence_kind:'metrics',  record:<8c-metrics-1> }\n//   { evidence_kind:'comments', record:<8c-comments-1> }\n// A08 collapses them back to ONE item per target before A09/A10 - no wx collision on\n// <date>.analysis.json, no LEDGER_DUPLICATE_TARGET.\n// Cross-node idiom: $('<node>').first(). A0L is splitInBatches batchSize 1, so exactly one target is\n// in flight and first() is exact; it also avoids paired-item resolution through A03/A04.\n// No binary is read here. If that ever changes, this.helpers.getBinaryDataBuffer is mandatory\n// (exec 103 standing rule) - never raw base64 of binary.data.data.\n// PRIVACY (R1 s4): author identifiers BELONG in evidence. Stripping is A08's deny-scan job, not A05's.\n// FAILURES: validation-class codes only, NEVER a FETCH_ code - AXF treats a structured non-FETCH_\n// code as never-credential-class, so a validation fault records a per-target failure and must not\n// trip the credential circuit breaker (exec 107 defect class). Throw text is colon-free (colons\n// mapped to ';') so n8n's last-colon serialization cannot strip the code/VID markers, and the exact\n// pre-sanitisation message rides in @@STAGE8C_MSG=<uri-encoded>@@ (s15j pattern).\nconst MAX_PAGES = 5;\nconst CORE = ['views','estimatedMinutesWatched','averageViewDuration','averageViewPercentage','likes','comments','shares','subscribersGained','subscribersLost'];\nconst OPT = ['impressions','impressionsCtr'];\nconst fail = (code, message, v) => {\n  const m = String(message);\n  throw new Error('@@STAGE8C_CODE=' + code + '@@ @@VID=' + (v || 'UNKNOWN') + '@@ ' + m.replace(/:/g, ';') + ' @@STAGE8C_MSG=' + encodeURIComponent(m) + '@@');\n};\nlet t = {};\ntry { t = $('A0L Loop Over Targets').first().json || {}; } catch (e) { t = {}; }\nconst vid = String(t.video_id || '');\nif (!/^[A-Za-z0-9_-]+$/.test(vid)) { fail('VALIDATE_TARGET_IDENTITY_MISSING', 'A05 cannot read a valid target video_id from A0L', null); }\nconst fetchDate = String(t.fetch_date || '');\nif (!/^\\d{4}-\\d{2}-\\d{2}$/.test(fetchDate)) { fail('VALIDATE_TARGET_IDENTITY_MISSING', 'A05 target fetch_date missing or malformed', vid); }\n// publication_identity: R1 s4 names project_id, which does not exist in receipt schema v1; A02\n// carries job_id in its place and this record mirrors A02's documented substitution.\nconst identity = { idempotency_key: t.idempotency_key || null, job_id: t.job_id || null, receipt_file: t.receipt_file || null };\nconst fetchedAt = new Date().toISOString();\n// Window mirrors A03's param rule exactly: 28-day inclusive, ending on the run's UTC date.\n// $('A03 Fetch Metrics').params would hand back the raw unevaluated '={{...}}' strings, so the rule\n// is reconstructed from fetch_date (A02's UTC date, identical to A03's endDate by construction).\n// IF A03'S WINDOW RULE CHANGES, CHANGE IT HERE TOO.\nconst endD = fetchDate;\nconst startD = new Date(Date.UTC(Number(endD.slice(0,4)), Number(endD.slice(5,7)) - 1, Number(endD.slice(8,10))) - 27 * 86400000).toISOString().slice(0,10);\nlet mResp = null;\ntry { mResp = $('A03 Fetch Metrics').first().json; } catch (e) { mResp = null; }\nif (!mResp || typeof mResp !== 'object' || !Array.isArray(mResp.columnHeaders)) { fail('VALIDATE_METRICS_ABSENT', 'no usable A03 reports.query response to normalize (expected columnHeaders + rows)', vid); }\nconst headers = mResp.columnHeaders.map(h => (h && h.name) || null);\nconst rows = Array.isArray(mResp.rows) ? mResp.rows : [];\nconst vIdx = headers.indexOf('video');\nif (vIdx >= 0) {\n  for (const r of rows) {\n    if (String(r[vIdx]) !== vid) { fail('VALIDATE_VIDEOID_ECHO_MISMATCH', 'A03 metrics row carries video ' + String(r[vIdx]) + ' but the target selected by A02 is ' + vid + ' - refusing to write mismatched evidence', vid); }\n  }\n}\nif (rows.length > 1) { fail('VALIDATE_METRICS_UNPARSEABLE', 'A03 returned ' + rows.length + ' rows for a single-video filter - ambiguous, refusing to write evidence', vid); }\nconst row = rows.length ? rows[0] : null;\nconst pick = (name) => { const i = headers.indexOf(name); if (i < 0) { return undefined; } return row ? row[i] : null; };\nconst metrics = {};\nfor (const k of CORE) { const v = pick(k); metrics[k] = (v === undefined ? null : v); }\nconst metrics_optional = {};\nfor (const k of OPT) { const v = pick(k); if (v !== undefined) { metrics_optional[k] = v; } }\n// A04 emits one item per page when pagination is on. Merge the pages into one comments array.\nconst pages = $input.all().map(i => i.json).filter(j => j && typeof j === 'object');\nconst isPage = (j) => j.kind === 'youtube#commentThreadListResponse' || Array.isArray(j.items);\nif (!pages.length || !pages.every(isPage)) { fail('VALIDATE_COMMENTS_ABSENT', 'A05 input is not a commentThreads.list page set - A04 produced no usable response', vid); }\nconst comments = [];\nfor (const p of pages) {\n  for (const th of (Array.isArray(p.items) ? p.items : [])) {\n    const sn = th.snippet || {};\n    const tc = sn.topLevelComment || {};\n    const cs = tc.snippet || {};\n    const echo = sn.videoId || cs.videoId || null;\n    if (echo && String(echo) !== vid) { fail('VALIDATE_VIDEOID_ECHO_MISMATCH', 'comment thread ' + String(th.id) + ' carries videoId ' + String(echo) + ' but the target selected by A02 is ' + vid + ' - refusing to write mismatched evidence', vid); }\n    const c = { comment_id: tc.id || th.id || null, published_at: cs.publishedAt || null, updated_at: cs.updatedAt || null, text: (cs.textOriginal !== undefined ? cs.textOriginal : (cs.textDisplay !== undefined ? cs.textDisplay : null)), like_count: (cs.likeCount !== undefined ? cs.likeCount : null), reply_count: (sn.totalReplyCount !== undefined ? sn.totalReplyCount : null), author_display: cs.authorDisplayName || null };\n    if (cs.parentId) { c.parent_id = cs.parentId; }\n    comments.push(c);\n  }\n}\nconst page_count = pages.length;\nconst truncated = page_count >= MAX_PAGES && !!pages[page_count - 1].nextPageToken;\nconst metricsRecord = { schema_version: '8c-metrics-1', video_id: vid, publication_identity: identity, fetched_at: fetchedAt, window: { start: startD, end: endD }, source: 'youtube_analytics_v2', metrics: metrics, metrics_optional: metrics_optional };\nconst commentsRecord = { schema_version: '8c-comments-1', video_id: vid, publication_identity: identity, fetched_at: fetchedAt, page_count: page_count, truncated: truncated, comments: comments };\nconst requireKeys = (rec, ver, keys) => {\n  if (rec.schema_version !== ver) { fail('VALIDATE_SCHEMA_INVALID', 'record schema_version is not ' + ver, vid); }\n  for (const k of keys) { if (!(k in rec)) { fail('VALIDATE_SCHEMA_INVALID', ver + ' record missing required key ' + k, vid); } }\n  if (rec.video_id !== vid) { fail('VALIDATE_SCHEMA_INVALID', ver + ' record video_id does not match the target', vid); }\n};\nrequireKeys(metricsRecord, '8c-metrics-1', ['video_id','publication_identity','fetched_at','window','source','metrics','metrics_optional']);\nrequireKeys(commentsRecord, '8c-comments-1', ['video_id','publication_identity','fetched_at','page_count','truncated','comments']);\nfor (const k of CORE) { if (!(k in metrics)) { fail('VALIDATE_SCHEMA_INVALID', 'metrics block missing required field ' + k, vid); } }\nfor (const k of CORE) { const v = metrics[k]; if (v !== null && typeof v !== 'number') { fail('VALIDATE_SCHEMA_INVALID', 'metric ' + k + ' is neither a number nor null', vid); } }\nif (!metricsRecord.window.start || !metricsRecord.window.end) { fail('VALIDATE_SCHEMA_INVALID', 'metrics window bounds could not be derived', vid); }\nif (!Array.isArray(commentsRecord.comments)) { fail('VALIDATE_SCHEMA_INVALID', 'comments is not an array', vid); }\nif (typeof commentsRecord.truncated !== 'boolean') { fail('VALIDATE_SCHEMA_INVALID', 'truncated is not a boolean', vid); }\nif (!Number.isInteger(commentsRecord.page_count) || commentsRecord.page_count < 1) { fail('VALIDATE_SCHEMA_INVALID', 'page_count is not a positive integer', vid); }\nfor (const c of comments) { if (!c.comment_id) { fail('VALIDATE_SCHEMA_INVALID', 'a comment carries no comment_id', vid); } }\n// Aggregate key naming: never emit a bare comments key here - A08's separation deny-scan matches a\n// quoted comments key and would fire SEPARATION_VIOLATION on our own aggregate. The YouTube metric\n// named 'comments' is carried as comment_count_reported.\nconst metricsAggregates = {};\nfor (const k of CORE) { metricsAggregates[k === 'comments' ? 'comment_count_reported' : k] = metrics[k]; }\nconst base = { video_id: vid, fetch_date: fetchDate, targets_selected_total: (t.targets_selected_total != null ? t.targets_selected_total : null), idempotency_key: identity.idempotency_key, job_id: identity.job_id, receipt_file: identity.receipt_file };\nreturn [\n  { json: Object.assign({}, base, { evidence_kind: 'metrics', record: metricsRecord, aggregates: metricsAggregates }) },\n  { json: Object.assign({}, base, { evidence_kind: 'comments', record: commentsRecord, aggregates: { comment_count: comments.length, page_count: page_count, truncated: truncated } }) }\n];"
+      },
+      "id": "a05",
+      "name": "A05 Validate + Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        192
+      ],
+      "onError": "continueErrorOutput",
+      "notes": "A05 Validate + Normalize - REALIZED 2026-08-04. Emits TWO items per target (metrics + comments) so A06 persists both R1 s4 evidence records; A08 collapses to one item per target before A09/A10. Offline: no credential, no outbound call, no disk write. Validation failures carry VALIDATE_* codes (never FETCH_*) so the AXF credential breaker cannot fire on a validation fault."
+    },
+    {
+      "parameters": {
+        "jsCode": "// A06 Write Raw Evidence - wx-exclusive append-only (design R1 s3; checkpoint 4).\n// Contract: each item carries { video_id, fetch_date, evidence_kind, record }.\n// Failures rethrow with @@VID=...@@ so AXF can attribute Code-throw failures (exec 98 finding).\n// Success stamps _stage8c_state='evidence_written' for A10's ledger accounting.\nconst fs = require('fs');\nconst path = require('path');\nconst ROOT = 'C:/Users/<USER>/.n8n-files/stage8c/evidence';\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  if (!j.video_id || !/^[A-Za-z0-9_-]+$/.test(String(j.video_id))) {\n    throw new Error('@@STAGE8C_CODE=EVIDENCE_VIDEOID_INVALID@@ A06 video_id missing or fails charset containment');\n  }\n  const vid = String(j.video_id);\n  try {\n    if (!j.fetch_date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(j.fetch_date))) { throw new Error('fetch_date missing or malformed'); }\n    if (!/^(metrics|comments)$/.test(String(j.evidence_kind || ''))) { throw new Error('evidence_kind not metrics|comments'); }\n    if (j.record === undefined) { throw new Error('record missing'); }\n    const dir = path.join(ROOT, vid);\n    fs.mkdirSync(dir, { recursive: true });\n    const filePath = path.join(dir, j.fetch_date + '.' + j.evidence_kind + '.json');\n    fs.writeFileSync(filePath, JSON.stringify(j.record, null, 2), { flag: 'wx' });\n    const st = fs.statSync(filePath);\n    out.push({ json: Object.assign({}, j, { evidence_path: filePath, evidence_bytes: st.size, _stage8c_state: 'evidence_written' }) });\n  } catch (e) {\n    throw new Error('@@STAGE8C_CODE=EVIDENCE_WRITE_FAILED@@ @@VID=' + vid + '@@ ' + (e && e.message ? e.message : String(e)));\n  }\n}\nreturn out;"
+      },
+      "id": "a06",
+      "name": "A06 Write Raw Evidence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        192
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// A07 Link Publication Identity - exactly-one-receipt join (design R1 s3; checkpoint 6).\n// Joins each item's video_id against the receipts directory READ FRESH FROM DISK (not trusting\n// carried fields). Exactly one published_verified receipt must match. Orphan (0) or ambiguous (>1)\n// -> attributable per-target throw -> AXF. Attaches receipt_ref { receipt_file, receipt_sha256,\n// idempotency_key, job_id } - the identity link analysis records cite.\nconst fs = require('fs');\nconst path = require('path');\nconst crypto = require('crypto');\nconst DIR = 'C:/Users/<USER>/.n8n-files/stage8b/receipts';\nconst out = [];\nconst files = fs.readdirSync(DIR).filter(f => f.endsWith('.receipt.yaml'));\nconst parsed = files.map(f => {\n  const full = path.join(DIR, f);\n  const buf = fs.readFileSync(full);\n  const text = buf.toString('utf8');\n  const resM = /^final_stage8b_result:\\s*(\\S+)\\s*$/m.exec(text);\n  const vidM = /^\\s+video_id:\\s*(\\S+)\\s*$/m.exec(text);\n  const idemM = /^idempotency_key:\\s*(\\S+)\\s*$/m.exec(text);\n  const jobM = /^\\s+job_id:\\s*(\\S+)\\s*$/m.exec(text);\n  return {\n    file: f,\n    result: resM ? resM[1] : null,\n    video_id: vidM && vidM[1] !== 'null' ? vidM[1] : null,\n    idempotency_key: idemM ? idemM[1] : null,\n    job_id: jobM ? jobM[1] : null,\n    sha256: crypto.createHash('sha256').update(buf).digest('hex').toUpperCase()\n  };\n});\nfor (const item of $input.all()) {\n  const j = item.json;\n  const vid = String(j.video_id || '');\n  if (!/^[A-Za-z0-9_-]+$/.test(vid)) {\n    throw new Error('@@STAGE8C_CODE=RECEIPT_JOIN_ORPHAN@@ @@VID=UNPARSEABLE-ID@@ A07 item without valid video_id');\n  }\n  const matches = parsed.filter(r => r.result === 'published_verified' && r.video_id === vid);\n  if (matches.length === 0) {\n    throw new Error('@@STAGE8C_CODE=RECEIPT_JOIN_ORPHAN@@ @@VID=' + vid + '@@ no published_verified receipt joins this video_id');\n  }\n  if (matches.length > 1) {\n    throw new Error('@@STAGE8C_CODE=RECEIPT_JOIN_AMBIGUOUS@@ @@VID=' + vid + '@@ ' + matches.length + ' receipts join this video_id - exactly one required');\n  }\n  const r = matches[0];\n  out.push({ json: Object.assign({}, j, { receipt_ref: { receipt_file: r.file, receipt_sha256: r.sha256, idempotency_key: r.idempotency_key, job_id: r.job_id } }) });\n}\nreturn out;"
+      },
+      "id": "a07",
+      "name": "A07 Link Publication Identity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        192
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// A08 Compose Analysis Record - derived-only composition + separation guard (checkpoint 7;\n// D-067 entry criterion 4 confinement). WHITELIST compose: never copies record/payload/comment\n// content - only identity, receipt_ref, evidence refs (path + SHA-256 computed from DISK bytes),\n// and aggregates. DENY-SCAN on the serialized result catches any forbidden key that slips\n// through a whitelisted field -> attributable throw -> AXF (per-target failure).\n//\n// COLLAPSE POINT (Owner contract ruling 2026-08-04). A05 emits TWO items per target - one\n// {evidence_kind:'metrics'}, one {evidence_kind:'comments'} - so A06 persists BOTH R1 s4 evidence\n// records. A08 groups them back to ONE item per target. The grouping lives here, not at A07,\n// because this is the node that builds evidence_refs and R1 s4's analysis record is inherently\n// one-per-target: collapsing at A07 would still leave A08 needing an edit to emit a multi-entry\n// evidence_refs, so A07 stays byte-untouched and this is the single smaller edit.\n// CONSEQUENCE: A09 still sees one item per target (no wx collision on <date>.analysis.json) and\n// A10 still sees one ledger row per video_id (no LEDGER_DUPLICATE_TARGET). A09 and A10 UNCHANGED.\nconst fs = require('fs');\nconst crypto = require('crypto');\nconst FORBIDDEN = /\"(record|payload|comments|items|authorDisplayName|authorChannelId|authorProfileImageUrl|textOriginal|textDisplay|author_name|comment_text)\"\\s*:/;\nconst out = [];\nconst groups = new Map();\nconst order = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const vid = String(j.video_id || '');\n  if (!/^[A-Za-z0-9_-]+$/.test(vid)) { throw new Error('@@STAGE8C_CODE=ANALYSIS_VIDEOID_INVALID@@ A08 item without valid video_id'); }\n  if (!groups.has(vid)) { groups.set(vid, []); order.push(vid); }\n  groups.get(vid).push(j);\n}\nfor (const vid of order) {\n  const group = groups.get(vid);\n  const evidenceRefs = [];\n  let aggregates = {};\n  let receiptRef = null;\n  let fetchDate = null;\n  let targetsTotal = null;\n  let state = null;\n  for (const j of group) {\n    if (j.evidence_path) {\n      const buf = fs.readFileSync(j.evidence_path);\n      evidenceRefs.push({ path: j.evidence_path, sha256: crypto.createHash('sha256').update(buf).digest('hex').toUpperCase(), kind: j.evidence_kind || null, bytes: buf.length });\n    }\n    aggregates = Object.assign(aggregates, j.aggregates || {});\n    if (j.receipt_ref) { receiptRef = j.receipt_ref; }\n    if (j.fetch_date) { fetchDate = j.fetch_date; }\n    if (j.targets_selected_total != null) { targetsTotal = j.targets_selected_total; }\n    if (j._stage8c_state) { state = j._stage8c_state; }\n  }\n  const composed = {\n    schema_version: '8c-analysis-1',\n    video_id: vid,\n    fetch_date: fetchDate,\n    derived_at: new Date().toISOString(),\n    receipt_ref: receiptRef,\n    evidence_refs: evidenceRefs,\n    aggregates: aggregates\n  };\n  const serialized = JSON.stringify(composed);\n  const hit = FORBIDDEN.exec(serialized);\n  if (hit) {\n    throw new Error('@@STAGE8C_CODE=SEPARATION_VIOLATION@@ @@VID=' + vid + '@@ forbidden key \"' + hit[1] + '\" in composed analysis record - raw/author content must stay in evidence only');\n  }\n  // Collapsed carriage is an explicit whitelist, not Object.assign of the group: the per-kind raw\n  // payload (record / evidence_kind) is deliberately DROPPED here - two records cannot both ride a\n  // single item and carrying either one arbitrarily would push raw payload down the ledger path.\n  // Everything downstream still reads is preserved: A09 needs analysis_record + fetch_date +\n  // video_id; A10 needs _stage8c_state + video_id + targets_selected_total; AXF (on an A09 fault)\n  // needs video_id + fetch_date + targets_selected_total. _stage8c_state is PROPAGATED from A06,\n  // never hardcoded here (D-062 evidence-defect class).\n  out.push({ json: {\n    video_id: vid,\n    fetch_date: fetchDate,\n    targets_selected_total: targetsTotal,\n    _stage8c_state: state,\n    receipt_ref: receiptRef,\n    evidence_paths: evidenceRefs.map(r => r.path),\n    aggregates: aggregates,\n    analysis_record: composed\n  } });\n}\nreturn out;"
+      },
+      "id": "a08",
+      "name": "A08 Compose Analysis Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        192
+      ],
+      "onError": "continueErrorOutput",
+      "notes": "A08 Compose Analysis Record - COLLAPSE POINT as of 2026-08-04 (Owner contract ruling). Groups A05's two per-target items (metrics + comments) into one analysis record carrying one evidence_refs entry per evidence file (path + SHA-256 from disk bytes). A07, A09 and A10 are unchanged by this edit. NOTE: checkpoint 7's original discharge (execs 106/107) predates this body and rests on the superseded single-item version."
+    },
+    {
+      "parameters": {
+        "jsCode": "// A09 Write Analysis + Read-Back - wx write, disk re-read, byte-verify (design R1 s3; checkpoint 7).\n// Same wx/Code-node realization as A06 (readWriteFile has no exclusive-write or read-back).\n// Writes ONLY the composed analysis_record - never the item's raw carriage.\nconst fs = require('fs');\nconst path = require('path');\nconst ROOT = 'C:/Users/<USER>/.n8n-files/stage8c/analysis';\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const vid = String(j.video_id || '');\n  if (!/^[A-Za-z0-9_-]+$/.test(vid)) { throw new Error('@@STAGE8C_CODE=ANALYSIS_VIDEOID_INVALID@@ A09 item without valid video_id'); }\n  try {\n    if (!j.analysis_record) { throw new Error('analysis_record missing'); }\n    if (!j.fetch_date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(j.fetch_date))) { throw new Error('fetch_date missing or malformed'); }\n    const dir = path.join(ROOT, vid);\n    fs.mkdirSync(dir, { recursive: true });\n    const filePath = path.join(dir, j.fetch_date + '.analysis.json');\n    const body = Buffer.from(JSON.stringify(j.analysis_record, null, 2), 'utf8');\n    fs.writeFileSync(filePath, body, { flag: 'wx' });\n    const readBack = fs.readFileSync(filePath);\n    if (!readBack.equals(body)) { throw new Error('read-back bytes differ from written bytes'); }\n    JSON.parse(readBack.toString('utf8'));\n    out.push({ json: Object.assign({}, j, { analysis_path: filePath, analysis_bytes: readBack.length, analysis_read_back_verified: true }) });\n  } catch (e) {\n    throw new Error('@@STAGE8C_CODE=ANALYSIS_WRITE_FAILED@@ @@VID=' + vid + '@@ ' + (e && e.message ? e.message : String(e)));\n  }\n}\nreturn out;"
+      },
+      "id": "a09",
+      "name": "A09 Write Analysis + Read-Back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        192
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// AXF Per-Target Failure Record - classify, record, contain (design R1 s3; checkpoint 5).\n// FRESH-ITEM CONSTRUCTION - never pass input items through (exec 98 finding).\n// Failure record: evidence/<video_id>/<run_date>.failure.json (wx). The failure IS evidence.\n// CREDENTIAL CIRCUIT BREAKER: credential-class -> write record, then THROW -> error output -> AXX.\n// CLASSIFIER (exec 107 fix): a structured @@STAGE8C_CODE@@ outside the FETCH_ family is NEVER\n// credential-class, whatever its wording - the bare word 'forbidden' in an internal message\n// false-fired the breaker. Free-text credential scanning applies only to unstructured errors\n// (raw HTTP-node failures). RX tightened: bare 'forbidden'/'access token' dropped (our own\n// messages collide); PERMISSION_DENIED added (Google's real 403 marker).\nconst fs = require('fs');\nconst path = require('path');\nconst ROOT = 'C:/Users/<USER>/.n8n-files/stage8c/evidence';\nconst CRED_RX = /\\b401\\b|\\b403\\b|\\bunauthorized\\b|\\binvalid_grant\\b|invalid credentials|PERMISSION_DENIED/i;\n// Throw-site marker helper (job spec R2/s4.5; the 07 s15j STAGE8B_MSG pattern). n8n's Code-node\n// error serialization strips everything before the LAST colon, so the plain text is colon-sanitised\n// (colons -> ';') and the exact pre-sanitisation message rides in a colon-free URI-encoded marker\n// that AXX decodes into upstream_error_message. Applied to the BREAKER ROUTE ONLY (job spec R2);\n// the TARGET_IDENTITY_LOST throw below was deliberately left unsanitised there, 'outside this run's\n// scope'. D-075 (2026-08-10) IS that scope: at exec 144 it fired, serialization kept only the tail\n// after the last colon inside the raw Google error body, and the run's only report of a lost\n// identity arrived as the fragment 'type.goog'. It now routes through fail8c like every other throw.\nconst fail8c = (code, vid, message) => {\n  const m = String(message);\n  throw new Error('@@STAGE8C_CODE=' + code + '@@' + (vid && /^[A-Za-z0-9_-]+$/.test(String(vid)) ? ' @@VID=' + vid + '@@' : '') + ' ' + m.replace(/:/g, ';') + ' @@STAGE8C_MSG=' + encodeURIComponent(m) + '@@');\n};\nconst now = new Date();\nconst runDate = now.toISOString().slice(0, 10);\n// ORIGIN READ (D-075, 2026-08-10). A0L is splitInBatches with batchSize 1, so\n// $('A0L Loop Over Targets').first() IS the in-flight target - the identical expression A03's\n// `filters` parameter uses, runtime-proven at exec 144. Read ONCE here and guarded: if A0L is\n// unreachable or yields nothing, originJson stays null and every consumer below falls through to\n// its existing behaviour (the TARGET_IDENTITY_LOST throw, or a null field). An absent origin is\n// absence of evidence, never a silent default (D-074 s2.2).\nlet originJson = null;\ntry {\n  const originItem = $('A0L Loop Over Targets').first();\n  if (originItem && originItem.json) { originJson = originItem.json; }\n} catch (e) { /* A0L unreachable - originJson stays null */ }\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  const errRaw = j.error === undefined ? j : j.error;\n  const errText = typeof errRaw === 'string' ? errRaw : JSON.stringify(errRaw);\n  // ORIGIN FALLBACK FOR TARGET IDENTITY (D-075, 2026-08-10; evidence exec 144). n8n builds an\n  // HTTP-node error item from the INPUT json plus `error`, so A04's 403 item carried A03's response\n  // shape - no video_id - and the raw Google error body carries no VID marker either. Both existing\n  // sources therefore missed and AXF THREW instead of recording: no failure record, A10 never ran,\n  // no ledger, and the run died at target 1 of 2 - per-target isolation defeated at the isolation\n  // node itself. The identity was never lost; A0L holds it. Same class as the D-073 A10 fix: the\n  // item journey trusted over the authoritative origin. PRECEDENCE IS UNCHANGED - the item-carried\n  // video_id stays FIRST and the VID marker SECOND, both proven; the origin is a third fallback\n  // consulted only when both miss. A present-but-malformed j.video_id still throws exactly as\n  // before - present is present.\n  let videoId = j.video_id;\n  let videoIdSource = videoId ? 'item' : null;\n  if (!videoId) {\n    const m = /@@VID=([A-Za-z0-9_-]+)@@/.exec(errText);\n    if (m) { videoId = m[1]; videoIdSource = 'vid_marker'; }\n  }\n  if (!videoId && originJson && originJson.video_id) {\n    videoId = originJson.video_id;\n    videoIdSource = 'a0l_origin';\n  }\n  if (!videoId || !/^[A-Za-z0-9_-]+$/.test(String(videoId))) {\n    fail8c('TARGET_IDENTITY_LOST', null, 'AXF cannot attribute a failure to a target - a vanished identity is a run fault. No item video_id, no VID marker in the error text, and the A0L origin is unreachable or carries none. err=' + errText.slice(0, 300));\n  }\n  // fetch_date and targets_selected_total are absent from HTTP-error items for the same reason, and\n  // A10 CONSUMES targets_selected_total - leaving it null needlessly pushes A10 onto its own A02\n  // origin fallback. Same precedence: item first, A0L origin second, null last.\n  const fetchDate = j.fetch_date != null ? j.fetch_date : ((originJson && originJson.fetch_date != null) ? originJson.fetch_date : null);\n  const targetsTotal = j.targets_selected_total != null ? j.targets_selected_total : ((originJson && originJson.targets_selected_total != null) ? originJson.targets_selected_total : null);\n  const codeM = /@@STAGE8C_CODE=([A-Z0-9_]+)@@/.exec(errText);\n  let credentialClass;\n  if (codeM) {\n    credentialClass = /^FETCH_/.test(codeM[1]) && CRED_RX.test(errText);\n  } else {\n    credentialClass = CRED_RX.test(errText);\n  }\n  const failureCode = codeM ? codeM[1] : (credentialClass ? 'FETCH_CREDENTIAL_CLASS' : 'TARGET_FAILURE_UNCLASSIFIED');\n  const dir = path.join(ROOT, String(videoId));\n  fs.mkdirSync(dir, { recursive: true });\n  const recPath = path.join(dir, runDate + '.failure.json');\n  fs.writeFileSync(recPath, JSON.stringify({\n    schema_version: '8c-failure-1',\n    video_id: videoId,\n    video_id_source: videoIdSource,\n    recorded_at: now.toISOString(),\n    failure_code: failureCode,\n    credential_class: credentialClass,\n    error_text: errText.slice(0, 2000)\n  }, null, 2), { flag: 'wx' });\n  if (credentialClass) {\n    fail8c('CREDENTIAL_CIRCUIT_BREAKER', videoId, 'credential-class failure recorded - abandoning run after one target, not N. code=' + failureCode);\n  }\n  out.push({ json: { video_id: videoId, fetch_date: fetchDate, _stage8c_state: 'failure_recorded', failure_code: failureCode, failure_record_path: recPath, targets_selected_total: targetsTotal } });\n}\nreturn out;"
+      },
+      "id": "axf",
+      "name": "AXF Per-Target Failure Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        528
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// A10 Run Summary + Ledger Verify (design R1 s3/s4; checkpoint 5).\n// Every selected target in EXACTLY ONE terminal state; ledger written wx; any gap -> throw -> AXX.\nconst fs = require('fs');\nconst path = require('path');\nconst RUNS = 'C:/Users/<USER>/.n8n-files/stage8c/runs';\nconst VALID = ['evidence_written', 'failure_recorded'];\n// Throw-site marker helper (job spec R2/s4.5; the 07 s15j STAGE8B_MSG pattern). n8n's Code-node\n// error serialization strips everything before the LAST colon, so the plain text is colon-sanitised\n// (colons -> ';') and the exact pre-sanitisation message rides in a colon-free URI-encoded marker\n// that AXX decodes into upstream_error_message.\nconst fail8c = (code, vid, message) => {\n  const m = String(message);\n  throw new Error('@@STAGE8C_CODE=' + code + '@@' + (vid && /^[A-Za-z0-9_-]+$/.test(String(vid)) ? ' @@VID=' + vid + '@@' : '') + ' ' + m.replace(/:/g, ';') + ' @@STAGE8C_MSG=' + encodeURIComponent(m) + '@@');\n};\n// ORIGIN SET (defects 2 and 3, fixed 2026-08-05). A02 emits one item per selected target, so\n// $('A02 Select Targets').all() IS the authoritative selected set. Read ONCE here, used twice: by\n// the zero-item guard immediately below and by the identity-set check after the loop. The\n// .first()-based TOTAL fallback further down is deliberately left byte-untouched - it is proven at\n// exec 127 and this read does not replace it. originCount/originIds stay null when A02 is\n// unreachable OR yielded nothing; both mean 'no origin evidence', and an absent origin is never\n// itself evidence of a fault.\nlet originCount = null;\nlet originIds = null;\ntry {\n  const originItems = $('A02 Select Targets').all();\n  if (Array.isArray(originItems) && originItems.length > 0) {\n    originCount = originItems.length;\n    originIds = originItems.map(it => (it && it.json && it.json.video_id) ? String(it.json.video_id) : null).filter(v => !!v);\n  }\n} catch (e) { /* A02 unreachable - originCount/originIds stay null */ }\nconst items = $input.all();\n// DEFECT 2 - SILENT UNDER-REPORT ON ZERO ITEMS (fixed 2026-08-05). The bare `return []` below is\n// CORRECT for the legitimate empty-receipts no-op (R1 s2) and is preserved exactly for that case.\n// It was wrong for the other one: if A02 selected N>0 and zero items reached A10, the run returned\n// empty with no ledger, no fault, and no evidence it had ever happened - the origin knew N>0 and\n// nothing asked it. Same class as the targets_selected_total defect: journey trusted over origin.\n// The LEDGER_ prefix is load-bearing - AXX classifies any /^LEDGER_/ code as ledger_mismatch with\n// no AXX edit; a code outside that family would land in unclassified_run_fault.\nif (items.length === 0) {\n  if (originCount != null && originCount > 0) {\n    fail8c('LEDGER_ZERO_ITEMS_WITH_TARGETS', null, 'A02 selected ' + originCount + ' target(s) but zero items reached A10 - refusing to return silently with no ledger and no accounting');\n  }\n  return [];\n}\nconst results = [];\nconst seen = {};\nlet total = null;\nlet totalSource = null;\nlet retiredTotal = null;\nlet retiredIds = null;\nfor (const item of items) {\n  const j = item.json || {};\n  const st = j._stage8c_state;\n  if (!VALID.includes(st)) {\n    fail8c('LEDGER_STATE_INVALID', j.video_id, 'item without a valid terminal state: ' + JSON.stringify(j).slice(0, 200));\n  }\n  if (!j.video_id) {\n    fail8c('LEDGER_IDENTITY_LOST', null, 'ledger item without video_id');\n  }\n  if (seen[j.video_id]) {\n    fail8c('LEDGER_DUPLICATE_TARGET', j.video_id, j.video_id + ' appears in two terminal states');\n  }\n  seen[j.video_id] = true;\n  if (j.targets_selected_total != null) {\n    if (total != null && total !== j.targets_selected_total) {\n      fail8c('LEDGER_TOTAL_CONFLICT', j.video_id, 'items disagree on targets_selected_total');\n    }\n    total = j.targets_selected_total;\n    totalSource = 'item';\n  }\n  if (retiredTotal == null && j.targets_retired_total != null) { retiredTotal = j.targets_retired_total; }\n  if (retiredIds == null && Array.isArray(j.targets_retired_ids)) { retiredIds = j.targets_retired_ids.slice(); }\n  results.push({ video_id: j.video_id, state: st, failure_code: j.failure_code || undefined });\n}\n// ORIGIN FALLBACK (defect fixed 2026-08-05; evidence exec 126). targets_selected_total rides the\n// SUCCESS path through A09. AXF's failure records cannot carry it: a Code-throw error item loses its\n// json (exec 98 finding), so AXF has nothing to copy and emits null. On an ALL-TARGETS-FAIL run A10\n// therefore saw no total and threw LEDGER_TOTAL_UNKNOWN - converting a correctly-isolated per-target\n// failure into a run-level fault and defeating per-target isolation (R1 s3) at the very last node.\n// Checkpoint 5 never caught it: exec 101 had a surviving good target carrying the total, and exec\n// 102's breaker meant A10 never ran. FIX: read the total from A02, the authoritative ORIGIN, instead\n// of from the item journey. The item-carried read above stays FIRST - it is correct when present.\nif (total == null) {\n  try {\n    const origin = $('A02 Select Targets').first().json || {};\n    if (origin.targets_selected_total != null) { total = origin.targets_selected_total; totalSource = 'a02_origin'; }\n  } catch (e) { /* A02 unreachable - fall through to the throw below */ }\n}\n// LAST RESORT, and still a real fault class: neither the item journey nor the A02 origin knows the\n// total, so the run genuinely cannot be accounted for.\nif (total == null) {\n  fail8c('LEDGER_TOTAL_UNKNOWN', null, 'no item carried targets_selected_total and the A02 origin is unreachable or carries none');\n}\nif (results.length !== total) {\n  fail8c('LEDGER_TARGET_UNACCOUNTED', null, 'selected=' + total + ' accounted=' + results.length);\n}\n// DEFECT 3 - IDENTITY SET NEVER VERIFIED AGAINST ORIGIN (fixed 2026-08-05). Everything above is a\n// COUNT check: LEDGER_TARGET_UNACCOUNTED compares cardinality, LEDGER_TOTAL_CONFLICT catches items\n// disagreeing about the total, LEDGER_DUPLICATE_TARGET blocks repeats WITHIN the batch. None of them\n// asks whether the accounted video_ids are the ones A02 actually selected, so N results carrying\n// entirely wrong identities passed and the ledger certified complete:true for videos nobody selected\n// - a false evidence claim in the one artifact whose whole purpose is accounting. Placed AFTER the\n// count checks on purpose: a cardinality fault keeps reporting under its existing proven code, and\n// this fires only on what they cannot see (right count, wrong identities). Skipped when the origin\n// is unreadable - the count checks already govern that path, and an absent origin is not evidence\n// of a mismatch.\nif (originIds) {\n  const originSet = {};\n  for (const v of originIds) { originSet[v] = true; }\n  const accountedSet = {};\n  for (const r of results) { accountedSet[String(r.video_id)] = true; }\n  const unexpected = Object.keys(accountedSet).filter(v => !originSet[v]);\n  const missing = Object.keys(originSet).filter(v => !accountedSet[v]);\n  if (unexpected.length > 0 || missing.length > 0) {\n    const parts = [];\n    if (unexpected.length > 0) { parts.push('accounted but never selected by A02 = [' + unexpected.join(', ') + ']'); }\n    if (missing.length > 0) { parts.push('selected by A02 but never accounted = [' + missing.join(', ') + ']'); }\n    fail8c('LEDGER_IDENTITY_SET_MISMATCH', null, 'accounted target set does not match the A02 origin set - ' + parts.join('; '));\n  }\n}\n// RETIREMENT FIELDS (R4/F5, 2026-08-11) - additive and optional within 8c-ledger-1; NO version bump\n// (D-074 ruling 1: additive-optional does not warrant one). Same origin-fallback precedence D-073\n// established for the total: the ITEM JOURNEY FIRST (correct when present), then the A02 ORIGIN,\n// guarded. AXF constructs fresh failure items and does not carry these fields, so an all-targets-\n// fail run arrives here with none - exactly the case the origin fallback exists for.\n// READER CONTRACT: absence means the run PREDATES retirement support, or the run could not determine\n// it. A reader must NOT infer zero retired targets from absence - the same rule as targets_total_source.\nif (retiredTotal == null || retiredIds == null) {\n  try {\n    const ro = $('A02 Select Targets').first().json || {};\n    if (retiredTotal == null && ro.targets_retired_total != null) { retiredTotal = ro.targets_retired_total; }\n    if (retiredIds == null && Array.isArray(ro.targets_retired_ids)) { retiredIds = ro.targets_retired_ids.slice(); }\n  } catch (e) { /* A02 unreachable - fields stay null and are omitted from the ledger */ }\n}\nfs.mkdirSync(RUNS, { recursive: true });\nconst runTs = new Date().toISOString().replace(/[:.]/g, '-');\nconst ledgerPath = path.join(RUNS, runTs + '.exec' + $execution.id + '.ledger.json');\n// targets_total_source makes the ledger state its own provenance - which source the accounting total\n// came from, rather than leaving a reader to assume.\nconst ledger = { schema_version: '8c-ledger-1', run_ts: runTs, execution_id: $execution.id, targets_selected: total, targets_total_source: totalSource, results: results, complete: true };\nif (retiredTotal != null) { ledger.targets_retired = retiredTotal; }\nif (retiredIds != null) { ledger.retired_ids = retiredIds; }\nfs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), { flag: 'wx' });\nreturn [{ json: Object.assign({}, ledger, { ledger_path: ledgerPath }) }];"
+      },
+      "id": "a10",
+      "name": "A10 Run Summary + Ledger Verify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        688,
+        464
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// AXX Containment - RUN-LEVEL faults only (design R1 s3; job spec s4.3; mirrors the Phase-06 NXX\n// evidence-fidelity pattern, 07 s15j). Reached from exactly four sources: A01 error (receipts\n// unreadable), A02 error (target-selection fault), AXF error (credential circuit breaker, plus\n// AXF's own un-attributable-target throw), A10 error (ledger mismatch).\n// PER-TARGET FAILURES NEVER REACH HERE - that is the isolation (R1 s3).\n// AXX WRITES NOTHING TO DISK (Owner ruling R1, 2026-08-04): R1 s3 enumerates exactly four storage\n// paths and s4 exactly four schemas, none of them a run-fault record. Run-fault evidence lives in\n// the n8n execution record, as through all of Phase 06. AXX composes terminal_error; AXY\n// (stopAndError, errorType errorObject) throws that object intact - no colon truncation.\nconst items = $input.all();\nconst first = items.length ? (items[0].json || {}) : {};\nconst errRaw = first.error === undefined ? first : first.error;\nconst errText = typeof errRaw === 'string' ? errRaw : JSON.stringify(errRaw);\nconst nowIso = new Date().toISOString();\n// --- 1. Message recovery (s15j pattern). The marker is colon-free and URI-encoded, so it survives\n// n8n's Code-node error serialization (which strips everything before the LAST colon).\n// RUNTIME-PROVEN exec 126, including with n8n's ' [line 13]' suffix appended after the marker -\n// the [^@]* capture stops at the closing @@ and is unaffected. Do not touch.\nlet recoveredMessage = null;\nconst msgM = /@@STAGE8C_MSG=([^@]*)@@/.exec(errText);\nif (msgM) {\n  try { recoveredMessage = decodeURIComponent(msgM[1]); } catch (e) { recoveredMessage = msgM[1]; }\n}\nconst strippedMessage = errText.replace(/@@STAGE8C_[A-Z_]+=[^@]*@@/g, '').replace(/@@VID=[^@]*@@/g, '').replace(/\\s+/g, ' ').trim();\nconst upstreamErrorMessage = recoveredMessage !== null ? recoveredMessage : strippedMessage;\nconst upstreamErrorMessageSource = recoveredMessage !== null ? 'stage8c_msg_marker' : 'raw_error';\n// s15j SELF-CORRECTED INVERSION (execs 89 -> 90): TRUE when recovery FAILS, not when it succeeds.\n// RUNTIME-PROVEN exec 126 (read false on a successful recovery). Do not touch.\nconst upstreamErrorMessageTruncated = (recoveredMessage === null);\n// --- 2. Structured code + identity markers.\nconst codeM = /@@STAGE8C_CODE=([A-Z0-9_]+)@@/.exec(errText);\nconst code = codeM ? codeM[1] : null;\nconst vidM = /@@VID=([A-Za-z0-9_-]+)@@/.exec(errText);\nconst markerVideoId = vidM ? vidM[1] : null;\n// --- 3a. REACHABILITY - explicitly NOT execution.\n// $(name).all() returns data for a node that never ran: n8n hands back the passthrough of a DISABLED\n// node. Exec 126 proved it - A03 and A04 were disabled, no outbound call happened, and every probe\n// read true. This map therefore answers exactly one question - 'did the $() proxy yield data here' -\n// which is what the marker-less A01 classifier below needs, AND NOTHING MORE. The field is named\n// nodes_data_reachable, not nodes_probed, so the terminal record cannot be misread as a claim that a\n// node executed.\nconst dataReachable = (name) => {\n  for (const branch of [0, 1]) {\n    try { const a = $(name).all(branch); if (Array.isArray(a) && a.length > 0) { return true; } } catch (e) { /* branch produced nothing */ }\n  }\n  return false;\n};\nconst nodesDataReachable = {};\nfor (const n of ['A01 Read Receipts', 'A02 Select Targets', 'A03 Fetch Metrics', 'A04 Fetch Comments', 'AXF Per-Target Failure Record', 'A10 Run Summary + Ledger Verify']) { nodesDataReachable[n] = dataReachable(n); }\n// --- 3b. platform_call_made - DERIVED FROM RESPONSE EVIDENCE, not from probe success.\n// Defect fixed 2026-08-05, evidence exec 126: this field read TRUE with both fetch nodes disabled and\n// no outbound call made. That is the D-062 evidence-fidelity defect class recurring inside the very\n// node built to fix it, and a terminal containment record falsely asserting a platform call is the\n// most serious kind of wrong this workflow can produce.\n// Shapes verified against the endpoints A03/A04 are configured against in this same workflow:\n//   A03 -> https://youtubeanalytics.googleapis.com/v2/reports  (reports.query)\n//          real body: { kind: 'youtubeAnalytics#resultTable', columnHeaders: [...], rows: [...] }\n//   A04 -> https://www.googleapis.com/youtube/v3/commentThreads (commentThreads.list)\n//          real body: { kind: 'youtube#commentThreadListResponse', items: [...], pageInfo: {...} }\n// An HTTP FAILURE shape also counts as a call: a real 401/403 returns no such body, and recording\n// 'never touched the platform' for a dead credential would be the opposite lie. Both tests are\n// SHAPE-based, so neither depends on branch semantics.\n// A disabled node's passthrough is the A0L loop tuple {video_id, idempotency_key, job_id,\n// receipt_file, fetch_date, targets_selected_total} - no kind, no columnHeaders, no items, no status\n// code, no error message. It matches neither test, which is the whole point.\nconst RESPONSE_KINDS = ['youtubeAnalytics#resultTable', 'youtube#commentThreadListResponse'];\nconst httpFailureShape = (j) => {\n  const e = (j && typeof j.error === 'object' && j.error !== null) ? j.error : j;\n  if (!e || typeof e !== 'object') { return false; }\n  if (e.httpCode != null || e.statusCode != null || e.status != null) { return true; }\n  const m = typeof e.message === 'string' ? e.message : '';\n  return /\\brequest failed\\b|\\bstatus code\\b|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(m);\n};\nconst callEvidenceFor = (name) => {\n  const ev = { response_body_seen: false, response_kind: null, http_failure_seen: false, data_reachable: nodesDataReachable[name] === true };\n  for (const branch of [0, 1]) {\n    let arr = null;\n    try { arr = $(name).all(branch); } catch (e) { arr = null; }\n    if (!Array.isArray(arr)) { continue; }\n    for (const it of arr) {\n      const j = (it && it.json) || {};\n      if (typeof j.kind === 'string' && RESPONSE_KINDS.indexOf(j.kind) >= 0) { ev.response_body_seen = true; ev.response_kind = j.kind; }\n      else if (Array.isArray(j.columnHeaders) || Array.isArray(j.items)) { ev.response_body_seen = true; }\n      if (httpFailureShape(j)) { ev.http_failure_seen = true; }\n    }\n  }\n  return ev;\n};\nconst platformCallEvidence = {\n  'A03 Fetch Metrics': callEvidenceFor('A03 Fetch Metrics'),\n  'A04 Fetch Comments': callEvidenceFor('A04 Fetch Comments')\n};\nconst platformCallMade = Object.keys(platformCallEvidence).some(k => platformCallEvidence[k].response_body_seen || platformCallEvidence[k].http_failure_seen);\n// --- 4. Classification. Run-level terminal states are R1 s3's four enumerated run faults plus one\n// mandatory explicit fallback (job spec R4). Classification runs on the CODE plus the already-\n// stripped message - never on the recovered message, which is evidence only (s15j rule).\nconst CRED_CODES = ['CREDENTIAL_CIRCUIT_BREAKER', 'FETCH_CREDENTIAL_CLASS'];\nconst SELECT_CODES = ['RECEIPT_PARSE_FAILED', 'RECEIPT_INTEGRITY_FAULT'];\nconst FILE_RX = /ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|no such file|cannot find|file not found|fileSelector/i;\nlet terminalState;\nlet category;\nlet sourceNode;\nif (code && CRED_CODES.indexOf(code) >= 0) {\n  terminalState = 'credential_failure'; category = 'credential'; sourceNode = 'AXF Per-Target Failure Record';\n} else if (code && SELECT_CODES.indexOf(code) >= 0) {\n  terminalState = 'target_selection_failure'; category = 'selection'; sourceNode = 'A02 Select Targets';\n} else if (code && /^LEDGER_/.test(code)) {\n  terminalState = 'ledger_mismatch'; category = 'accounting'; sourceNode = 'A10 Run Summary + Ledger Verify';\n} else if (!code && !nodesDataReachable['A02 Select Targets'] && FILE_RX.test(errText)) {\n  // A01 is a readWriteFile node - it has no fail() helper and no throw site to instrument, so an\n  // A01 fault arrives MARKER-LESS and is classified from the bare n8n file error (job spec R2).\n  terminalState = 'receipts_unreadable'; category = 'io'; sourceNode = 'A01 Read Receipts';\n} else {\n  // MANDATORY EXPLICIT FALLBACK - must exist and must not pass silently. Anything that is not one\n  // of R1 s3's four enumerated run faults lands here loudly, carrying its code verbatim. AXF's\n  // TARGET_IDENTITY_LOST is a known occupant: it is a genuine run fault that R1 s3 never enumerated.\n  terminalState = 'unclassified_run_fault'; category = 'unclassified';\n  sourceNode = nodesDataReachable['A10 Run Summary + Ledger Verify'] ? 'A10 Run Summary + Ledger Verify' : (nodesDataReachable['AXF Per-Target Failure Record'] ? 'AXF Per-Target Failure Record' : (nodesDataReachable['A02 Select Targets'] ? 'A02 Select Targets' : 'A01 Read Receipts'));\n}\n// --- 5. Ledger reference where available (absent by construction on a ledger_mismatch, since A10\n// throws before writing).\nlet ledgerPath = null;\nlet targetsSelected = null;\ntry { const l = $('A10 Run Summary + Ledger Verify').first().json || {}; ledgerPath = l.ledger_path || null; targetsSelected = l.targets_selected != null ? l.targets_selected : null; } catch (e) { /* no ledger */ }\nif (targetsSelected === null) { try { const s = $('A02 Select Targets').first().json || {}; targetsSelected = s.targets_selected_total != null ? s.targets_selected_total : null; } catch (e) { /* no selection */ } }\n// --- 6. BINDING OUTPUT CONTRACT: a top-level terminal_error object. AXY's expression is\n// {{ JSON.stringify($json.terminal_error) }} - this key is the interface, do not rename it.\nconst terminalError = {\n  code: code,\n  category: category,\n  terminal_state: terminalState,\n  source_node: sourceNode,\n  contained_at_utc: nowIso,\n  message: upstreamErrorMessage,\n  upstream_error_message_source: upstreamErrorMessageSource,\n  upstream_error_message_truncated: upstreamErrorMessageTruncated,\n  platform_call_made: platformCallMade,\n  platform_call_evidence: platformCallEvidence,\n  execution_id: $execution.id,\n  run_ts: nowIso,\n  video_id: markerVideoId,\n  targets_selected: targetsSelected,\n  ledger_path: ledgerPath,\n  nodes_data_reachable: nodesDataReachable\n};\nreturn [{ json: {\n  terminal_error: terminalError,\n  final_result: terminalState,\n  terminal_state: terminalState,\n  upstream_error_message: upstreamErrorMessage,\n  upstream_error_message_source: upstreamErrorMessageSource,\n  upstream_error_message_truncated: upstreamErrorMessageTruncated,\n  platform_call_made: platformCallMade,\n  contained_at_utc: nowIso,\n  raw_error_text: errText.slice(0, 2000),\n  input_item_count: items.length\n} }];"
+      },
+      "id": "axx",
+      "name": "AXX Containment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1008,
+        672
+      ],
+      "notes": "AXX Containment - REALIZED 2026-08-04, evidence defects fixed 2026-08-05 (evidence exec 126). Run-level faults only; per-target failures never reach here. Writes nothing to disk (Owner ruling R1). platform_call_made is now derived from RESPONSE-SHAPE evidence (A03 columnHeaders / youtubeAnalytics#resultTable, A04 items / youtube#commentThreadListResponse, or an HTTP-failure shape for a real 401/403) - NOT from $() probe success, which returns passthrough data for a DISABLED node and made exec 126 assert a platform call that never happened. nodes_probed is renamed nodes_data_reachable and means reachability only; platform_call_evidence records what was actually found per fetch node. Marker recovery and the truncated-flag inversion are runtime-proven at exec 126 and unchanged."
+    },
+    {
+      "parameters": {
+        "errorType": "errorObject",
+        "errorObject": "={{ JSON.stringify($json.terminal_error) }}"
+      },
+      "id": "5f80045b-6533-4284-8d7c-6c28bb4669c9",
+      "name": "AXY Terminal",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1232,
+        672
+      ],
+      "notes": "Terminal fail-closed sink. Throws the structured terminal_error produced by AXX. No retry, no platform call, and no automatic evidence cleanup. Node type is stopAndError with errorType errorObject (NOT a Code-node throw): a Code throw carries a message STRING and would hit the D-064 colon-truncation defect on the very payload AXX just reconstructed - the error object carries it intact. Exact mirror of Phase 06's NXY."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "a4a5c0e8-a75f-4cc5-816a-fd612f231d03",
+      "name": "A00 Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -208,
+        304
+      ],
+      "notes": "A00 Schedule Trigger - daily 09:00 America/New_York (D-071). Replaces the build-phase Manual Trigger. Fires outside the publish shell's 00:00-03:00 ET window and after YouTube Analytics' overnight update. Resolves against workflow settings.timezone = America/New_York (DST-correct). The workflow is published; this trigger fires daily."
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "<WEBHOOK_PATH_REDACTED>",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "ab881a1b-3e4b-499a-acc5-0c47dbfb9a74",
+      "name": "A0W Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -208,
+        480
+      ],
+      "webhookId": "<WEBHOOK_ID_REDACTED>",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "<CREDENTIAL_ID>",
+          "name": "GDBME Webhook Auth"
+        }
+      },
+      "notes": "A0W Webhook Trigger - authenticated remote on-demand entry (D-071). POST only, long unguessable path, Header Auth bound to an Owner-created credential. The workflow is published, so the production webhook URL is live and requests must carry the Header Auth credential. OPERATIONAL CONSTRAINT (not a defect): A06/A09/AXF write with flag wx, so a second run for the same video on the same calendar date hits EEXIST and produces a run fault. This trigger means 'run today's cycle if the schedule missed it', not 're-run at will'."
+    }
+  ],
+  "connections": {
+    "A01 Read Receipts": {
+      "main": [
+        [
+          {
+            "node": "A02 Select Targets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXX Containment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A02 Select Targets": {
+      "main": [
+        [
+          {
+            "node": "A0L Loop Over Targets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXX Containment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A0L Loop Over Targets": {
+      "main": [
+        [
+          {
+            "node": "A10 Run Summary + Ledger Verify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "A03 Fetch Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A03 Fetch Metrics": {
+      "main": [
+        [
+          {
+            "node": "A04 Fetch Comments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A04 Fetch Comments": {
+      "main": [
+        [
+          {
+            "node": "A05 Validate + Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A05 Validate + Normalize": {
+      "main": [
+        [
+          {
+            "node": "A06 Write Raw Evidence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A06 Write Raw Evidence": {
+      "main": [
+        [
+          {
+            "node": "A07 Link Publication Identity",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A07 Link Publication Identity": {
+      "main": [
+        [
+          {
+            "node": "A08 Compose Analysis Record",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A08 Compose Analysis Record": {
+      "main": [
+        [
+          {
+            "node": "A09 Write Analysis + Read-Back",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A09 Write Analysis + Read-Back": {
+      "main": [
+        [
+          {
+            "node": "A0L Loop Over Targets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXF Per-Target Failure Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AXF Per-Target Failure Record": {
+      "main": [
+        [
+          {
+            "node": "A0L Loop Over Targets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AXX Containment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A10 Run Summary + Ledger Verify": {
+      "main": [
+        [],
+        [
+          {
+            "node": "AXX Containment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AXX Containment": {
+      "main": [
+        [
+          {
+            "node": "AXY Terminal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A00 Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "A01 Read Receipts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A0W Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "A01 Read Receipts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "binaryMode": "separate",
+    "timezone": "America/New_York"
+  }
+}

@@ -1,0 +1,98 @@
+# EXAMPLE PUBLICATION JOB - fabricated values, for reading only.
+#
+# Every field below is one the control-plane workflow actually validates.
+# The trailing comment on each field names the node(s) that check it.
+#
+# This file will NOT pass the pipeline:
+#   - media.checksum / file_size_bytes describe no real file (N08 rejects).
+#   - provenance.signature is a placeholder; P01 rejects it in any online mode.
+#
+# The top-level key "_stage8b" is reserved for workflow-generated control
+# metadata; a job that defines it is rejected (N02).
+
+schema:
+  template: gig-driver-bible-youtube-publication-job   # N02: exact match
+  version: 1                                           # N02: exact match
+
+job:
+  id: job-example-0001                                 # N09, N12, N13: non-empty; audit id, deliberately NOT part of the idempotency key
+  workflow_version: stage8b-offline-shell-v1           # N02: exact match (historical contract identifier); N12, N13
+  state: ready_for_validation                          # N03: exact match; N13 re-checks
+  intent_version: 1                                    # N09: positive integer; increment to deliberately republish the same video
+
+project:
+  id: gdb-example-project                              # N09: part of the idempotency key
+
+platform:
+  name: youtube                                        # N06, N09, N13: must be "youtube"
+  account: UCwVGTNfMKMr8bPDexVcv7yA                    # N06: must equal the verified target channel ID; N09 key component; N13
+
+media:
+  filename: example-short.mp4                          # N06: bare .mp4 leaf name, no separators or traversal; N08: must equal the staged file's name
+  file_size_bytes: 1048576                             # N08: must equal the staged file's byte length
+  checksum_algorithm: sha256                           # N08: must be "sha256"
+  checksum: "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # N08: must equal computed SHA-256; N09 reconciles
+
+metadata:
+  youtube_title: "Three numbers to check before accepting any delivery offer"   # N06: non-empty; P03 upload; P04/P08 read-back compare
+  description: |-                                      # N06: non-empty; must contain hashtags_rendered; only approved hashtags; no "tags:"/"privacy:"-style label lines
+    Pay, distance, and time. A quick framework for deciding whether an offer is worth taking.
+
+    #GigDriver #DeliveryTips
+  metadata_complete: true                              # N06: must be explicitly true
+  made_for_kids: false                                 # N06: explicit boolean; P03 upload; P07 flip
+  privacy: public                                      # N06: validated only, ignored at publish. Upload is private, then P07U sets privacyStatus 'public' unconditionally and P08 requires it. Set other visibility by hand in YouTube Studio after Gate-2.
+  category: 22                                         # N06: non-empty string or positive integer; P03 upload
+  region: US                                           # N06: null or two-letter uppercase code
+  tags:                                                # N06: unique, non-empty, no leading "#", no repeated whitespace
+    - gig economy
+    - delivery driver tips
+  hashtags:                                            # N06: unique, each "#" + no spaces
+    - "#GigDriver"
+    - "#DeliveryTips"
+  hashtags_rendered: "#GigDriver #DeliveryTips"        # N06: must equal hashtags joined by one space
+
+schedule:
+  timezone: America/New_York                           # N06: exact match
+  allowed_window_start: "00:00"                        # N06: HH:MM, earlier than end
+  allowed_window_end: "03:00"                          # N06: HH:MM
+  default_time: "01:00"                                # N06: inside the window
+  scheduled_at_local: null                             # N06: both null or both set; required when privacy is "scheduled"
+  scheduled_at_utc: null                               # N06: ISO 8601 ending in Z when set
+  dst_resolution: null                                 # N06: required non-empty only when timestamps are set
+
+policy:
+  emergency_stop: false                                # N04: explicit boolean, true blocks; N13 re-checks
+  # emergency_stop_mutation / emergency_stop_full_automation: optional; true on either blocks (N04, unauthorized two-scope model)
+  autopublish_enabled: true                            # N05: explicit boolean; must be true for offline and standing_auto
+  publish_mode: offline                                # N05: offline | proving | standing_auto; P00 routes offline to the receipt chain, P06/P06R route the rest
+  policy_version: "1.0"                                # N05: string "1.0" (quoted - unquoted YAML would parse a number)
+  claude_may_select_time: false                        # N05: explicit boolean
+  claims_cleared: true                                 # N05: must be explicitly true (rights attestation)
+  music_rights_status: original-voiceover-no-music     # N05: explicit non-empty string; value deliberately not enumerated
+
+idempotency:
+  key: null                                            # N09: computed; if supplied it must equal the computed idem-v2 key
+  key_components: []                                   # N09: must be an array (overwritten with the canonical component names)
+  key_used: false                                      # N09: explicit boolean; N13: must be false
+  lock_acquired: false                                 # N09: explicit boolean; N12: must be false before acquisition
+
+upload:
+  attempted: false                                     # N06, N13: must be false
+
+publication_receipt:
+  exists: false                                        # N06, N13: must be false
+  video_id: null                                       # N06, N13, N16: must be null
+  url: null                                            # N06, N13, N16: must be null
+  upload_timestamp: null                               # N06, N13, N16: must be null
+  publication_timestamp: null                          # N06, N13, N16: must be null
+
+read_back:
+  performed: false                                     # N06, N13: must be false
+
+validation: {}                                         # N06: must be a mapping; N16 records the result
+
+provenance:                                            # P01 (proving and standing_auto only; offline never reaches P01)
+  run_id: run-example-0001                             # P01: non-empty; replay-store key (sanitised to [A-Za-z0-9._-])
+  timestamp: "2026-09-20T12:00:00Z"                    # P01: string; within 72h past and 5min future of verification
+  signature: "<SIGNATURE_PLACEHOLDER>"                 # P01: base64 Ed25519 over canonical JSON (job minus this field and _stage8b). WILL NOT VERIFY.
