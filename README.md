@@ -23,6 +23,8 @@ Node names are the live ones. The prefix tells you the stage: `N` is the shared
 validation and receipt chain, `P` the platform (publish) branch, `S` the queue
 scheduler, and `A` analytics.
 
+Node notes reference internal decision records (D-numbers) that are not published here.
+
 ---
 
 ## Publication control plane (`publication-control-plane.json`)
@@ -32,7 +34,7 @@ scheduler, and `A` analytics.
 00:00–03:00 America/New_York window, and `S01 Claim Job (queue)` moves the
 oldest queued job into the active slot. Every check routes failures to
 `NXX Error / Containment` and then to `NXY Terminal Failure`, which throws with
-no retry, no platform call and no automatic cleanup. Nothing fails open.
+no retry, no platform call and no automatic cleanup.
 
 ### Validation chain (no platform calls)
 

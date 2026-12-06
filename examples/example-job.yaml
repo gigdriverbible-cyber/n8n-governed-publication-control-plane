@@ -1,4 +1,5 @@
-# EXAMPLE PUBLICATION JOB - fabricated values, for reading only.
+# EXAMPLE PUBLICATION JOB - fabricated values, for reading only, EXCEPT platform.account:
+# that is the real target channel ID (a public identifier, deliberately unmasked).
 #
 # Every field below is one the control-plane workflow actually validates.
 # The trailing comment on each field names the node(s) that check it.
