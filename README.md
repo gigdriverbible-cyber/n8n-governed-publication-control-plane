@@ -216,13 +216,44 @@ masked machine paths.
 
 ---
 
-## What has been observed in production
+## What has been observed at runtime
 
-Two runtime facts are claimed, and nothing more:
+These results come from controlled test runs and test content on the live
+channel. They are not routine publishing.
 
-- A real publication on 2026-08-07 passed Gate-2 read-back verification.
-- The comments path returned HTTP 200 in production.
+- **Terminal outcomes.** All nine core terminal classifications were
+  triggered with test fixtures on an inactive copy of the workflow, with no
+  platform calls. The nine are:
+  - offline validation passed (the success outcome)
+  - duplicate receipt
+  - emergency stop
+  - validation failure
+  - source-identity mismatch
+  - unexpected prior state
+  - stale lock
+  - active lock
+  - unclassified failure
 
-Each workflow file was exported from the version that was published at export
-time. Some nodes have been renamed since those runs, and no claim is made here
-about the renamed nodes being exercised.
+  The stale lock was preserved, not broken.
+- **Auto-revert.** In one test run the video was flipped public, but Gate-2
+  read it back immediately and saw `private`, because YouTube was still
+  processing it. The workflow classified that as a mismatch, and
+  `P08X Revert to Private` put the video back to private, so no unverified
+  public video was left behind. That run is why `P07W Gate-2 Settle` (a
+  30-second wait) now sits before Gate-2. The re-run passed Gate-2 and wrote a
+  verified receipt. The test videos were deleted afterwards.
+- **Scheduled test publication.** On 2026-08-07 a test publication fired from
+  the schedule trigger, passed Gate-2 read-back verification, and ended with a
+  verified receipt.
+- **Analytics.** The analytics workflow has run unattended on its daily
+  schedule and fetched real metrics. It has also ingested real comments (three,
+  posted from the channel's own account) while keeping commenter identity and
+  comment text out of the analysis records.
+
+**Not yet observed:** an unattended publication of real production content.
+
+Six nodes in the publication workflow were renamed after these runs. The change
+also updated the internal references to those nodes and rewrote five node
+notes. No logic changed. This was checked by reversing the renames: the result
+matched the pre-change export byte for byte across all 46 nodes, apart from the
+five rewritten notes. The renamed nodes have not yet run in a publication.
