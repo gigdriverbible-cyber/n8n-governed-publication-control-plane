@@ -200,8 +200,9 @@ contains no sensitive literal.
 
 This is the Ed25519 signer and verifier for publication jobs. Its
 `canonicalize()` and `canonicalJson()` functions match the ones inside
-`P01 Provenance Verify (Ed25519)` token for token, so a signature that passes
-here passes in P01.
+`P01 Provenance Verify (Ed25519)` token for token, so a signature that verifies
+here passes P01's signature check. P01 separately enforces the timestamp window
+and the replay guard.
 
 To verify a job locally against a public key:
 
